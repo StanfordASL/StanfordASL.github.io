@@ -305,6 +305,19 @@ def top_of_reply(text):
     return "\n".join(out)
 
 
+def message_text(msg):
+    """Plain-text body; falls back to the HTML part for HTML-only replies."""
+    parts = {"text/plain": "", "text/html": ""}
+    for part in msg.walk():
+        if part.get_content_type() in parts and part.get_payload(decode=True):
+            parts[part.get_content_type()] += part.get_payload(decode=True).decode(errors="ignore")
+    if parts["text/plain"].strip():
+        return parts["text/plain"]
+    html = re.split(r"(?i)<blockquote|<div[^>]*(gmail_quote|divRplyFwdMsg|appendonsend)", parts["text/html"])[0]
+    html = re.sub(r"(?i)<br\s*/?>|</p>|</div>", "\n", html)
+    return re.sub(r"<[^>]+>", " ", html).replace("&nbsp;", " ")
+
+
 def sender_allowed(sender, allowed):
     return sender in allowed or sender.endswith("@stanford.edu") or sender.endswith(".stanford.edu")
 
@@ -328,11 +341,7 @@ def read_replies(state, allowed):
         sender = email.utils.parseaddr(msg.get("From", ""))[1].lower()
         if not sender_allowed(sender, allowed):
             continue
-        body = ""
-        for part in msg.walk():
-            if part.get_content_type() == "text/plain":
-                body += part.get_payload(decode=True).decode(errors="ignore")
-        reply = norm(top_of_reply(body))
+        reply = norm(top_of_reply(message_text(msg)))
         verdict = ("dismissed" if norm(DISMISS_PHRASE) in reply
                    else "validated" if norm(VALIDATE_PHRASE) in reply else None)
         if not verdict:
