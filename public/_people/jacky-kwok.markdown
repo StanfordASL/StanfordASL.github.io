@@ -10,7 +10,7 @@ email: jackyk02@stanford.edu
 # github:
 # linkedin:
 # website:
-# gscholar:
+gscholar: 8mao_AUAAAAJ
 ---
 Jacky is a PhD student in the Department of Computer Science at Stanford University, advised by Professors Marco Pavone and Azalia Mirhoseini. His research lies at the intersection of machine learning, systems, and robotics, with a particular focus on test-time scaling and foundation models for robotics. He is part of the Autonomous Systems Lab and the Scaling Intelligence Lab.
 
