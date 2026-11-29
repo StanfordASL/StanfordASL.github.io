@@ -38,6 +38,8 @@ DISMISS_PHRASE = "This paper does not belong on the lab website."
 # Current members whose team page has no email.
 EMAIL_OVERRIDES = {"xilun zhang": "xilunz@stanford.edu", "yousef liang": "youzhil@stanford.edu",
                    "zhe fu": "zhefu@stanford.edu"}
+# Papers never to add or email about (matched by title prefix).
+SKIP_TITLES = ["Nemotron 3.5 Super and Lightning"]
 ATOM = "{http://www.w3.org/2005/Atom}"
 
 
@@ -380,6 +382,8 @@ def main():
         year = int(art["year"]) if str(art.get("year", "")).isdigit() else today.year
         key = norm(title)
         if key in state or year < today.year - SINCE_YEARS or in_bib(title, titles):
+            continue
+        if any(key.startswith(norm(t)) for t in SKIP_TITLES):
             continue
         if args.init:
             state[key] = {"title": title, "status": "preexisting"}
