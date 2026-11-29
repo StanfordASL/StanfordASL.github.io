@@ -284,7 +284,8 @@ def email_text(entry, authors_display, n):
         f"{entry['bibtex']}\n"
         f"When you have checked it (and fixed anything wrong), reply to this email with:\n\n"
         f"  {VALIDATE_PHRASE}\n\n"
-        f"That stops these reminders.\n\n"
+        f"That stops these reminders. Replies are checked once a day, and you will get a "
+        f"confirmation email when yours is recorded.\n\n"
         f"If this paper should not be on the lab website, speak with Marco first. Only if you "
         f"both agree, reply with:\n\n"
         f"  {DISMISS_PHRASE}\n\n"
@@ -323,7 +324,8 @@ def sender_allowed(sender, allowed):
 
 
 def read_replies(state, allowed):
-    """Apply validate/dismiss replies from the inbox to pending entries."""
+    """Apply validate/dismiss replies from the inbox (and spam) to pending entries,
+    and send each replier a confirmation so a missed reply can't go unnoticed."""
     user, pw = os.environ.get("GMAIL_USER"), os.environ.get("GMAIL_APP_PASSWORD")
     if not (user and pw):
         sys.exit("GMAIL_USER / GMAIL_APP_PASSWORD not set; cannot read replies")
@@ -331,27 +333,52 @@ def read_replies(state, allowed):
     if not pending:
         return
     since = (dt.date.today() - dt.timedelta(days=60)).strftime("%d-%b-%Y")
+    recorded = []
+    used = {e["msgid"] for e in state.values() if e.get("msgid")}  # each reply counts once
     m = imaplib.IMAP4_SSL("imap.gmail.com", timeout=30)
     m.login(user, pw)
-    m.select("INBOX", readonly=True)
-    _, ids = m.search(None, f"(SINCE {since})")
-    for i in ids[0].split():
-        _, data = m.fetch(i, "(RFC822)")
-        msg = email.message_from_bytes(data[0][1])
-        sender = email.utils.parseaddr(msg.get("From", ""))[1].lower()
-        if not sender_allowed(sender, allowed):
+    for folder in ("INBOX", '"[Gmail]/Spam"'):
+        if m.select(folder, readonly=True)[0] != "OK":
             continue
-        reply = norm(top_of_reply(message_text(msg)))
-        verdict = ("dismissed" if norm(DISMISS_PHRASE) in reply
-                   else "validated" if norm(VALIDATE_PHRASE) in reply else None)
-        if not verdict:
-            continue
-        subj = norm(str(make_header(decode_header(msg.get("Subject", "")))))
-        for key, entry in pending.items():
-            if key in subj and entry["status"] == "pending":
-                entry.update(status=verdict, by=sender, on=dt.date.today().isoformat())
-                print(f"{verdict.upper()} by {sender}: {entry['title']}")
+        _, ids = m.search(None, f"(SINCE {since})")
+        for i in ids[0].split():
+            _, data = m.fetch(i, "(BODY.PEEK[])")
+            msg = email.message_from_bytes(data[0][1])
+            sender = email.utils.parseaddr(msg.get("From", ""))[1].lower()
+            msgid = (msg.get("Message-ID") or "").strip()
+            if not sender_allowed(sender, allowed) or msgid in used:
+                continue
+            reply = norm(top_of_reply(message_text(msg)))
+            verdict = ("dismissed" if norm(DISMISS_PHRASE) in reply
+                       else "validated" if norm(VALIDATE_PHRASE) in reply else None)
+            if not verdict:
+                continue
+            subj = norm(str(make_header(decode_header(msg.get("Subject", "")))))
+            open_ = {k: e for k, e in pending.items() if e["status"] == "pending"}
+            hits = [k for k, e in open_.items() if k in subj or norm(e["title"]) in subj]
+            about_known = any(k in subj or norm(e.get("title", "")) in subj
+                              for k, e in state.items())
+            if not hits and not about_known:
+                # Subject edited or a fresh email (not a reply about any tracked paper,
+                # e.g. an old one already handled): use the sender's only pending paper.
+                mine = [k for k, e in open_.items() if (e.get("email") or "").lower() == sender]
+                hits = mine if len(mine) == 1 else []
+            if not hits and not about_known:
+                print(f"warn: {verdict} reply from {sender} matched no pending paper "
+                      f"(subject {subj[:80]!r})", file=sys.stderr)
+            for k in hits:
+                pending[k].update(status=verdict, by=sender, on=dt.date.today().isoformat(),
+                                  msgid=msgid)
+                used.add(msgid)
+                recorded.append((sender, pending[k]))
+                print(f"{verdict.upper()} by {sender}: {pending[k]['title']}")
     m.logout()
+    for sender, e in recorded:
+        done = ("is marked as validated" if e["status"] == "validated"
+                else "will be removed from the lab website")
+        send(sender, None, f"[ASL website] Recorded: {e['title']}",
+             f"Thanks. Your reply was recorded: the entry for \"{e['title']}\" {done}, "
+             f"and you will not get further reminders about it.\n")
 
 
 # --- Main --------------------------------------------------------------------
