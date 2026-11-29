@@ -8,6 +8,13 @@ and the lab member closest to first author is emailed daily, cc Marco, asking
 them to check the entry and add the venue. Reminders stop when they reply with
 VALIDATE_PHRASE, or with DISMISS_PHRASE (which also removes the entry).
 
+Schedule (one daily job): every day it reads replies and re-sends reminders from the
+saved state, with no SerpAPI use. Once a week (from SCAN_NOT_BEFORE) it also scans
+Scholar, spending at most (searches left - reserve) / (scans until the plan resets on
+the 9th), so the budget holds whatever the lab's size. Members are matched by Scholar ID
+(the paper must be on their own profile), or by full first name for members whose team
+page has no gscholar ID.
+
 Dry-run by default (prints the entries and emails, changes nothing).
   --send     write the bib, email, read replies, save state.
   --commit   with --send: commit and push the bib before emailing, so the
@@ -33,6 +40,11 @@ REPO_URL = "https://github.com/StanfordASL/stanfordasl.github.io"
 SITE_URL = "https://stanfordasl.github.io/publications/"
 BOT_OWNER = "asl-reminder-bot"
 REMIND_EVERY_DAYS, SINCE_YEARS = 1, 1  # remind daily until the member replies
+RECHECK_DAYS, MAX_CHECKS = 7, 4  # papers not (yet) on any member's Scholar profile
+# SerpAPI budget: 250 searches/month, plan resets on the 9th. Scholar is only scanned
+# weekly; daily runs just read replies and re-send reminders from saved state.
+SCAN_EVERY_DAYS, PLAN_RESET_DAY, SEARCH_RESERVE = 7, 9, 5
+SCAN_NOT_BEFORE = dt.date(2026, 12, 9)  # current month's searches are nearly used up
 VALIDATE_PHRASE = "I have validated this entry."
 DISMISS_PHRASE = "This paper does not belong on the lab website."
 # Current members whose team page has no email.
@@ -89,6 +101,51 @@ def is_author(person, author):
     return a[-1] == last and a[0][:1] == person["first"][:1]
 
 
+PROFILE_CACHE = {}
+
+
+def on_profile(member, title):
+    """Is this paper on the member's own Google Scholar profile? (one SerpAPI call per
+    member per run, cached)."""
+    sid = member["scholar"]
+    if sid not in PROFILE_CACHE:
+        try:
+            data = serpapi(author_id=sid, sort="pubdate", num=100, hl="en")
+            PROFILE_CACHE[sid] = [a.get("title", "") for a in data.get("articles", [])]
+        except Exception as e:
+            print(f"warn: could not fetch {member['name']}'s Scholar profile: {e}", file=sys.stderr)
+            PROFILE_CACHE[sid] = None
+    titles = PROFILE_CACHE[sid]
+    return None if titles is None else any(same_title(title, t) for t in titles)
+
+
+def full_name_match(member, author):
+    """Without a Scholar ID, require the full first name (arXiv lists full names)."""
+    a = norm(author).split()
+    return is_author(member, author) and len(a[0]) > 1 and a[0] == member["first"]
+
+
+def confirmed_recipient(title, authors, members):
+    """Earliest author who is a current member, confirmed by Scholar ID when the member
+    has one. Returns (member, how) or (None, reason)."""
+    unresolved = False
+    for a in authors:
+        for m in members:
+            if not is_author(m, a):
+                continue
+            if m["scholar"]:
+                ok = on_profile(m, title)
+                if ok:
+                    return m, "scholar-id"
+                unresolved |= ok is None
+            elif full_name_match(m, a):
+                return m, "full-name (no Scholar ID on team page)"
+            else:
+                print(f"warn: {a!r} may be {m['name']} but they have no Scholar ID and only "
+                      f"initials are listed; not counting it for {title!r}", file=sys.stderr)
+    return None, ("profile fetch failed" if unresolved else "no confirmed current member")
+
+
 def bib_titles(bib_text):
     titles = re.findall(r"^\s*title\s*=\s*(.+?),?\s*$", bib_text, re.M)
     return [norm(re.sub(r"[{}]", "", t)) for t in titles]
@@ -105,10 +162,39 @@ def in_bib(title, titles):
 
 # --- Scholar (SerpAPI) -------------------------------------------------------
 
+SERPAPI_CALLS, SERPAPI_CAP = 0, 0
+
+
+def searches_left():
+    """Searches left on the SerpAPI plan (the account endpoint itself is free)."""
+    url = "https://serpapi.com/account.json?" + urllib.parse.urlencode(
+        {"api_key": os.environ.get("SERPAPI_KEY", "")})
+    try:
+        with urllib.request.urlopen(url, timeout=30) as r:
+            return int(json.load(r)["plan_searches_left"])
+    except Exception as e:
+        print(f"warn: could not read SerpAPI balance: {e}", file=sys.stderr)
+        return None
+
+
+def scan_cap(left, today):
+    """Searches this scan may use: what's left, minus a reserve, split evenly over the
+    scans remaining before the plan resets."""
+    reset = today.replace(day=PLAN_RESET_DAY)
+    if today.day >= PLAN_RESET_DAY:
+        reset = (reset.replace(day=1) + dt.timedelta(days=32)).replace(day=PLAN_RESET_DAY)
+    scans = max(1, -(-(reset - today).days // SCAN_EVERY_DAYS))
+    return max(0, (left - SEARCH_RESERVE) // scans)
+
+
 def serpapi(**params):
+    global SERPAPI_CALLS
     key = os.environ.get("SERPAPI_KEY")
     if not key:
         sys.exit("SERPAPI_KEY not set (or use --fixture)")
+    if SERPAPI_CALLS >= SERPAPI_CAP:
+        raise RuntimeError(f"SerpAPI budget for this scan used ({SERPAPI_CAP} searches)")
+    SERPAPI_CALLS += 1
     params.update(api_key=key, engine="google_scholar_author")
     url = "https://serpapi.com/search.json?" + urllib.parse.urlencode(params)
     for attempt in range(2):
@@ -356,8 +442,8 @@ def read_replies(state, allowed):
             subj = norm(str(make_header(decode_header(msg.get("Subject", "")))))
             open_ = {k: e for k, e in pending.items() if e["status"] == "pending"}
             hits = [k for k, e in open_.items() if k in subj or norm(e["title"]) in subj]
-            about_known = any(k in subj or norm(e.get("title", "")) in subj
-                              for k, e in state.items())
+            about_known = any(k in subj or norm(e["title"]) in subj
+                              for k, e in state.items() if not k.startswith("_") and e.get("title"))
             if not hits and not about_known:
                 # Subject edited or a fresh email (not a reply about any tracked paper,
                 # e.g. an old one already handled): use the sender's only pending paper.
@@ -390,13 +476,14 @@ def main():
     ap.add_argument("--init", action="store_true")
     ap.add_argument("--fixture")
     ap.add_argument("--show", action="store_true")
+    ap.add_argument("--scan", action="store_true", help="force a Scholar scan today")
+    ap.add_argument("--no-scan", action="store_true", help="reminders and replies only")
     args = ap.parse_args()
 
     members, marco = load_roster()
     if not marco or not marco["scholar"]:
         sys.exit("Could not find Marco's Scholar ID in public/_people")
     marco_email = os.environ.get("MARCO_EMAIL") or "pavone@stanford.edu"
-    articles = json.load(open(args.fixture)) if args.fixture else fetch_articles(marco["scholar"])
     bib_text = BIB.read_text()
     original_bib = bib_text
     state = json.loads(STATE.read_text()) if STATE.exists() else {}
@@ -411,13 +498,36 @@ def main():
             bib_text = remove_bot_entry(bib_text, e["bibkey"])
             e["removed"] = True
 
-    # 1. Add an entry for each recent lab paper that is missing from the bib.
+    # 1. Weekly (budgeted) Scholar scan: add each recent lab paper missing from the bib.
+    global SERPAPI_CAP
+    meta = state.setdefault("_meta", {})
+    last = meta.get("last_scan")
+    due = (today >= SCAN_NOT_BEFORE and
+           (not last or (today - dt.date.fromisoformat(last)).days >= SCAN_EVERY_DAYS))
+    articles = []
+    if args.fixture:
+        SERPAPI_CAP = 10 ** 6
+        articles = json.load(open(args.fixture))
+    elif args.scan or (due and not args.no_scan and (args.send or args.init)):
+        left = searches_left()
+        SERPAPI_CAP = 0 if left is None else scan_cap(left, today)
+        print(f"scan: {left} searches left, this scan may use {SERPAPI_CAP}")
+        if SERPAPI_CAP >= 1:
+            articles = fetch_articles(marco["scholar"])
+            meta["last_scan"] = today.isoformat()
+    else:
+        print(f"no Scholar scan today (last scan {last}; next due "
+              f"{max(SCAN_NOT_BEFORE, dt.date.fromisoformat(last) + dt.timedelta(SCAN_EVERY_DAYS)) if last else SCAN_NOT_BEFORE})")
     titles = bib_titles(bib_text)
     for art in articles:
         title = art.get("title", "")
         year = int(art["year"]) if str(art.get("year", "")).isdigit() else today.year
         key = norm(title)
-        if key in state or year < today.year - SINCE_YEARS or in_bib(title, titles):
+        prior = state.get(key)
+        recheck = (prior and prior.get("status") == "not-lab"
+                   and (today - dt.date.fromisoformat(prior["checked"])).days >= RECHECK_DAYS
+                   and prior.get("checks", 0) < MAX_CHECKS)
+        if (prior and not recheck) or year < today.year - SINCE_YEARS or in_bib(title, titles):
             continue
         if any(key.startswith(norm(t)) for t in SKIP_TITLES):
             continue
@@ -426,9 +536,15 @@ def main():
             continue
         arxiv = arxiv_lookup(title, art.get("publication", ""))
         authors = arxiv["authors"] if arxiv else scholar_authors(art)
-        who = next((m for a in authors for m in members if is_author(m, a)), None)
+        if not any(is_author(m, a) for a in authors for m in members):
+            continue  # no current PhD/postdoc name on this paper at all
+        who, how = confirmed_recipient(title, authors, members)
         if not who:
-            continue  # no current PhD/postdoc on this paper
+            if how != "profile fetch failed":  # Scholar profiles can lag; look again later
+                state[key] = {"title": title, "status": "not-lab", "checked": today.isoformat(),
+                              "checks": (prior or {}).get("checks", 0) + 1}
+            print(f"skip ({how}): {title}")
+            continue
         if not who["email"]:
             print(f"warn: no email for {who['name']}; skipping {title!r}", file=sys.stderr)
             continue
@@ -442,9 +558,11 @@ def main():
             "bibtex": bibtex, "authors": ", ".join(authors),
             "source": "arXiv" if arxiv else "Google Scholar",
             "link": f"https://arxiv.org/abs/{arxiv['id']}" if arxiv else art.get("link", ""),
-            "recipient": who["name"], "email": who["email"], "status": "pending",
+            "recipient": who["name"], "email": who["email"], "matched_by": how,
+            "status": "pending",
             "sent": 0, "last": None, "added": today.isoformat()}
-        print(f"{tag}  add {bibkey} ({state[key]['source']}): {state[key]['title']}")
+        print(f"{tag}  add {bibkey} ({state[key]['source']}; {who['name']} via {how}): "
+              f"{state[key]['title']}")
         if args.show:
             print(bibtex)
 

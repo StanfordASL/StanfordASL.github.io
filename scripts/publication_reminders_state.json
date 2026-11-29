@@ -229,13 +229,16 @@
   "authors": "Tianjun Gu, Tianyu Xin, Kuan Zhang, Bowen Yang, Kok-Chung Chua, Peize Li, Xinran Zhang, Yupeng Chen, Qiyue Zhao, Qinlei Xie, Jianhang Liu, Yucheng Lu, Yinan Han, Marco Pavone, Yiming Li",
   "bibkey": "GuXinEtAl2026",
   "bibtex": "@article{GuXinEtAl2026,\n  author    = {Gu, T. and Xin, T. and Zhang, K. and Yang, B. and Chua, K. and Li, P. and Zhang, X. and Chen, Y. and Zhao, Q. and Xie, Q. and Liu, J. and Lu, Y. and Han, Y. and Pavone, M. and Li, Y.},\n  title     = {Towards spatial supersensing in the wild},\n  journal   = {European Conference on Computer Vision, 419-436},\n  year      = {2026},\n  url       = {https://scholar.google.com/citations?view_op=view_citation&hl=en&user=RhOpyXcAAAAJ&pagesize=40&sortby=pubdate&citation_for_view=RhOpyXcAAAAJ:oldoQiaHq2UC},\n  keywords  = {sub},\n  owner     = {asl-reminder-bot},\n  timestamp = {2026-11-29}\n}\n",
+  "checked": "2026-11-29",
+  "checks": 4,
   "email": "xilunz@stanford.edu",
   "last": "2026-11-29",
   "link": "https://scholar.google.com/citations?view_op=view_citation&hl=en&user=RhOpyXcAAAAJ&pagesize=40&sortby=pubdate&citation_for_view=RhOpyXcAAAAJ:oldoQiaHq2UC",
+  "note": "Name collision: 'X Zhang' is not Xilun (not on his Scholar profile); no current member on paper.",
   "recipient": "Xilun Zhang",
   "sent": 1,
   "source": "Google Scholar",
-  "status": "pending",
+  "status": "not-lab",
   "title": "Towards spatial supersensing in the wild",
   "year": 2026
  }

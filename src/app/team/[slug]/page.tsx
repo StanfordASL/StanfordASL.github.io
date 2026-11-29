@@ -43,6 +43,8 @@ function roleLabel(person: Person): string {
       return 'External Research Affiliate'
     case 'alumni':
       return 'Alumni'
+    case 'visitingscholar':
+      return 'Visiting Scholar'
     case 'staff':
       return person.role || 'Staff'
     default:

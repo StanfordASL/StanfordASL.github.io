@@ -3,7 +3,7 @@ layout: person
 title:  "Fabio Hübel"
 last:   "Hübel"
 date:   2026-01-01 00:00:00 -0700
-position: alumni
+position: visitingscholar
 current: "Stealth Startup"
 excerpt: "Embodied agents for robotic search and spatial reasoning"
 img: FabioHuebel.png
