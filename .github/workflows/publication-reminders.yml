@@ -11,28 +11,46 @@ on:
 
 permissions:
   contents: write
+  actions: write
+
+concurrency:
+  group: publication-reminders
+  cancel-in-progress: false
 
 jobs:
   remind:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+      - name: Configure git
+        run: |
+          git config user.name "asl-reminder-bot"
+          git config user.email "noreply@github.com"
+          echo "START_SHA=$(git rev-parse HEAD)" >> "$GITHUB_ENV"
       - name: Run reminder script
         env:
           SERPAPI_KEY: ${{ secrets.SERPAPI_KEY }}
           GMAIL_USER: ${{ secrets.GMAIL_USER }}
           GMAIL_APP_PASSWORD: ${{ secrets.GMAIL_APP_PASSWORD }}
-          FALLBACK_EMAIL: ${{ secrets.FALLBACK_EMAIL }}
         run: |
           mode="${{ github.event.inputs.mode || vars.REMINDER_MODE || 'dry-run' }}"
           case "$mode" in
-            send)  python3 scripts/publication_reminders.py --send ;;
+            send)  python3 scripts/publication_reminders.py --send --commit ;;
             init)  python3 scripts/publication_reminders.py --init ;;
-            *)     python3 scripts/publication_reminders.py ;;
+            *)     python3 scripts/publication_reminders.py --show ;;
           esac
       - name: Save reminder state
+        if: always()
         run: |
-          git config user.name "asl-reminder-bot"
-          git config user.email "noreply@github.com"
-          git add scripts/publication_reminders_state.json || true
-          git diff --cached --quiet || (git commit -m "Update publication reminder state [skip ci]" && git push)
+          git add scripts/publication_reminders_state.json content/bibliography/ASL_Bib.bib 2>/dev/null || true
+          if ! git diff --cached --quiet; then
+            git commit -m "Update publication reminder state [skip ci]"
+            git pull --rebase -q && git push -q
+          fi
+      - name: Redeploy the site if publications changed
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if ! git diff --quiet "$START_SHA" HEAD -- content/bibliography; then
+            gh workflow run deploy.yml --ref main
+          fi

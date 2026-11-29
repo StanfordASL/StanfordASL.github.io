@@ -1,18 +1,27 @@
 #!/usr/bin/env python3
-"""Daily reminder: find Marco's new Google Scholar papers that include a current
-lab member, and email that member (closest to first author) to add the paper to
-the website if it is missing from content/bibliography/ASL_Bib.bib.
+"""Daily publication sync for the ASL website.
 
-Dry-run by default; pass --send to actually email.
-  --init     record everything currently missing as already-seen (no emails);
-             run once before enabling the daily job to avoid a flood.
+Finds Marco's recent Google Scholar papers that include a current PhD student or
+postdoc. Each one missing from content/bibliography/ASL_Bib.bib is added
+automatically as a preprint (metadata from arXiv when available, else Scholar),
+and the lab member closest to first author is emailed daily, cc Marco, asking
+them to check the entry and add the venue. Reminders stop when they reply with
+VALIDATE_PHRASE, or with DISMISS_PHRASE (which also removes the entry).
+
+Dry-run by default (prints the entries and emails, changes nothing).
+  --send     write the bib, email, read replies, save state.
+  --commit   with --send: commit and push the bib before emailing, so the
+             email never points at an entry that isn't in the repo.
+  --init     mark everything currently missing as handled (no entries, no emails).
   --fixture  read Scholar articles from a JSON file instead of calling SerpAPI.
+  --show     print full email text and BibTeX.
 
-Env: SERPAPI_KEY (Scholar via SerpAPI), GMAIL_USER, GMAIL_APP_PASSWORD,
-     FALLBACK_EMAIL (recipient when a member has no email on their page).
+Env: SERPAPI_KEY, GMAIL_USER, GMAIL_APP_PASSWORD, MARCO_EMAIL (default pavone@stanford.edu).
 """
-import argparse, datetime as dt, difflib, email, imaplib, json, os, re, smtplib, sys, unicodedata
-import time, urllib.error, urllib.parse, urllib.request
+import argparse, datetime as dt, difflib, email, imaplib, json, os, re, smtplib, subprocess
+import sys, time, unicodedata, urllib.error, urllib.parse, urllib.request
+import xml.etree.ElementTree as ET
+from email.header import decode_header, make_header
 from email.message import EmailMessage
 from pathlib import Path
 
@@ -20,11 +29,16 @@ ROOT = Path(__file__).resolve().parent.parent
 PEOPLE = ROOT / "public/_people"
 BIB = ROOT / "content/bibliography/ASL_Bib.bib"
 STATE = Path(__file__).resolve().parent / "publication_reminders_state.json"
-REMIND_EVERY_DAYS, SINCE_YEARS = 1, 1  # remind daily until published or dismissed
+REPO_URL = "https://github.com/StanfordASL/stanfordasl.github.io"
+SITE_URL = "https://stanfordasl.github.io/publications/"
+BOT_OWNER = "asl-reminder-bot"
+REMIND_EVERY_DAYS, SINCE_YEARS = 1, 1  # remind daily until the member replies
+VALIDATE_PHRASE = "I have validated this entry."
 DISMISS_PHRASE = "This paper does not belong on the lab website."
 # Current members whose team page has no email.
 EMAIL_OVERRIDES = {"xilun zhang": "xilunz@stanford.edu", "yousef liang": "youzhil@stanford.edu",
                    "zhe fu": "zhefu@stanford.edu"}
+ATOM = "{http://www.w3.org/2005/Atom}"
 
 
 def norm(s):
@@ -68,20 +82,26 @@ def is_author(person, author):
     a = norm(author).split()
     if not a:
         return False
-    # Scholar format is "M Foutter" / "Marco Pavone"; compare last name + first initial.
+    # "M Foutter" / "Matt Foutter"; compare last name + first initial.
     last = person["last"].split()[-1]
     return a[-1] == last and a[0][:1] == person["first"][:1]
 
 
-def bib_titles():
-    titles = re.findall(r"^\s*title\s*=\s*(.+?),?\s*$", BIB.read_text(), re.M)
+def bib_titles(bib_text):
+    titles = re.findall(r"^\s*title\s*=\s*(.+?),?\s*$", bib_text, re.M)
     return [norm(re.sub(r"[{}]", "", t)) for t in titles]
 
 
-def in_bib(title, bib):
-    t = norm(title)
-    return any(t == b or difflib.SequenceMatcher(None, t, b).ratio() >= 0.9 for b in bib)
+def same_title(a, b):
+    a, b = norm(a), norm(b)
+    return a == b or difflib.SequenceMatcher(None, a, b).ratio() >= 0.9
 
+
+def in_bib(title, titles):
+    return any(same_title(title, t) for t in titles)
+
+
+# --- Scholar (SerpAPI) -------------------------------------------------------
 
 def serpapi(**params):
     key = os.environ.get("SERPAPI_KEY")
@@ -107,31 +127,127 @@ def fetch_articles(marco_id):
 LOOKUP_FAILURES = 0
 
 
-def full_authors(article):
-    """Author strings are truncated with '...'; fetch the full list for new papers."""
+def scholar_authors(article):
+    """Scholar truncates long author lists with '...'; fetch the full list."""
     global LOOKUP_FAILURES
-    if "..." not in article.get("authors", "") or not article.get("citation_id"):
-        return article.get("authors", "")
-    if LOOKUP_FAILURES >= 3:  # SerpAPI is struggling; stop burning time
-        return article["authors"]
+    authors = article.get("authors", "")
+    if "..." in authors and article.get("citation_id") and LOOKUP_FAILURES < 3:
+        try:
+            data = serpapi(view_op="view_citation", citation_id=article["citation_id"], hl="en")
+            authors = data.get("citation", {}).get("authors", authors)
+        except Exception as e:  # keep the daily run alive; fall back to the truncated list
+            LOOKUP_FAILURES += 1
+            print(f"warn: Scholar author lookup failed for {article.get('title')!r}: {e}",
+                  file=sys.stderr)
+    return [a.strip() for a in authors.split(",") if a.strip() and a.strip() != "..."]
+
+
+# --- arXiv -------------------------------------------------------------------
+
+def arxiv_lookup(title, publication=""):
+    """arXiv record for a paper (by the ID Scholar lists, else by title), or None."""
+    m = re.search(r"arXiv:(\d{4}\.\d{4,5})", publication)
+    if m:
+        params = {"id_list": m.group(1)}
+    else:
+        params = {"search_query": 'ti:"' + re.sub(r"[^A-Za-z0-9 ]+", " ", title).strip() + '"',
+                  "max_results": 5}
+    url = "http://export.arxiv.org/api/query?" + urllib.parse.urlencode(params)
+    time.sleep(3)  # arXiv asks for at most one request every 3 seconds
     try:
-        data = serpapi(view_op="view_citation", citation_id=article["citation_id"], hl="en")
-    except Exception as e:  # keep the daily run alive; fall back to the truncated list
-        LOOKUP_FAILURES += 1
-        print(f"warn: full author lookup failed for {article.get('title')!r}: {e}", file=sys.stderr)
-        return article["authors"]
-    return data.get("citation", {}).get("authors", article["authors"])
+        with urllib.request.urlopen(url, timeout=30) as r:
+            feed = ET.fromstring(r.read())
+    except Exception as e:
+        print(f"warn: arXiv lookup failed for {title!r}: {e}", file=sys.stderr)
+        return None
+    for e in feed.findall(ATOM + "entry"):
+        t = " ".join(e.findtext(ATOM + "title", "").split())
+        if not same_title(t, title):
+            continue
+        arxiv_id = re.sub(r"v\d+$", "", e.findtext(ATOM + "id", "").rsplit("/abs/", 1)[-1])
+        return {"id": arxiv_id, "title": t,
+                "authors": [a.findtext(ATOM + "name", "").strip() for a in e.findall(ATOM + "author")],
+                "abstract": " ".join(e.findtext(ATOM + "summary", "").split()),
+                "year": e.findtext(ATOM + "published", "")[:4]}
+    return None
 
 
-def pick_recipient(authors, members):
-    """Current member whose name appears earliest in the author list."""
-    best = None
-    for i, a in enumerate(authors):
-        for m in members:
-            if is_author(m, a) and (best is None or i < best[0]):
-                best = (i, m)
-    return best[1] if best else None
+# --- BibTeX ------------------------------------------------------------------
 
+def bib_name(full):
+    """'Luis A. Pabon' or 'LA Pabon' -> 'Pabon, L. A.'"""
+    parts = full.replace(".", " ").split()
+    if len(parts) < 2:
+        return full
+    given = parts[:-1]
+    if len(given) == 1 and given[0].isupper() and len(given[0]) <= 3:
+        initials = list(given[0])  # Scholar style "LA"
+    else:
+        initials = [g[0] for g in given]
+    return f"{parts[-1]}, " + " ".join(i.upper() + "." for i in initials)
+
+
+def tex(s):
+    return re.sub(r"(?<!\\)([%&#])", r"\\\1", s.replace("{", "").replace("}", ""))
+
+
+def make_key(authors, year, bib_text):
+    lasts = [re.sub(r"[^A-Za-z]", "", unicodedata.normalize("NFKD", a.split()[-1])
+                    .encode("ascii", "ignore").decode()) for a in authors[:2]]
+    base = "".join(lasts[:2]) + ("EtAl" if len(authors) > 2 else "") + str(year)
+    key, n = base, 0
+    while re.search(r"@\w+\{" + re.escape(key) + ",", bib_text):
+        n += 1
+        key = base + "abcdefghijklmnopqrstuvwxyz"[n - 1]
+    return key
+
+
+def build_entry(art, authors, arxiv, year, bib_text, today):
+    title = arxiv["title"] if arxiv else art.get("title", "")
+    key = make_key(authors, year, bib_text)
+    fields = [("author", " and ".join(bib_name(a) for a in authors)), ("title", tex(title))]
+    if arxiv:
+        fields += [("journal", f"arXiv preprint arXiv:{arxiv['id']}"), ("year", str(year)),
+                   ("abstract", tex(arxiv["abstract"])),
+                   ("url", f"https://arxiv.org/abs/{arxiv['id']}")]
+    else:
+        venue = re.sub(r",\s*\d{4}$", "", art.get("publication", "")).strip()
+        fields += ([("journal", tex(venue))] if venue else []) + [("year", str(year))]
+        if art.get("link"):
+            fields.append(("url", art["link"]))
+    fields += [("keywords", "sub"), ("owner", BOT_OWNER), ("timestamp", today.isoformat())]
+    body = ",\n".join(f"  {k:<9} = {{{v}}}" for k, v in fields)
+    return key, f"@article{{{key},\n{body}\n}}\n"
+
+
+def insert_entry(bib_text, entry):
+    marker = bib_text.find("\n@Comment{jabref-meta")
+    if marker == -1:
+        return bib_text.rstrip("\n") + "\n\n" + entry
+    return bib_text[:marker].rstrip("\n") + "\n\n" + entry + bib_text[marker:]
+
+
+def remove_bot_entry(bib_text, key):
+    """Remove an entry this bot added (only if it still carries the bot owner)."""
+    m = re.search(r"\n*@article\{" + re.escape(key) + r",.*?\n\}\n", bib_text, re.S)
+    if not m or f"{{{BOT_OWNER}}}" not in m.group(0):
+        return bib_text
+    return bib_text[:m.start()] + "\n" + bib_text[m.end():]
+
+
+def git_commit_push(paths, message):
+    subprocess.run(["git", "add", *map(str, paths)], cwd=ROOT, check=True)
+    if subprocess.run(["git", "diff", "--cached", "--quiet"], cwd=ROOT).returncode == 0:
+        return
+    subprocess.run(["git", "commit", "-q", "-m", message], cwd=ROOT, check=True)
+    for attempt in range(3):
+        if subprocess.run(["git", "push", "-q"], cwd=ROOT).returncode == 0:
+            return
+        subprocess.run(["git", "pull", "-q", "--rebase"], cwd=ROOT, check=True)
+    sys.exit("git push failed; not sending emails")
+
+
+# --- Email -------------------------------------------------------------------
 
 def send(msg_to, cc, subject, body):
     msg = EmailMessage()
@@ -145,120 +261,178 @@ def send(msg_to, cc, subject, body):
         s.send_message(msg)
 
 
+def email_text(entry, authors_display, n):
+    first = entry["recipient"].split()[0]
+    subject = f"[ASL website] Please check your paper on the lab website: {entry['title']}"
+    body = (
+        f"Hi {first},\n\n"
+        f"Google Scholar lists a publication with author list \"{authors_display}\" that was not "
+        f"on the lab website:\n\n"
+        f"  \"{entry['title']}\" ({entry['year']})\n  {entry['link']}\n\n"
+        f"It has now been added to the lab website automatically as a preprint "
+        f"({SITE_URL}). Because the entry was generated automatically from {entry['source']}, "
+        f"it may contain mistakes. Please:\n\n"
+        f"  1. Check the entry is populated correctly: title, author names and order, year, "
+        f"and link.\n"
+        f"  2. If the paper has been accepted at a conference or journal, add the venue "
+        f"(for a conference, change it to @inproceedings with booktitle = {{...}}; for a "
+        f"journal, set journal = {{...}}) and remove the line keywords = {{sub}}.\n\n"
+        f"The entry has key {entry['bibkey']} in content/bibliography/ASL_Bib.bib in "
+        f"{REPO_URL} (edit it directly or open a pull request). As added:\n\n"
+        f"{entry['bibtex']}\n"
+        f"When you have checked it (and fixed anything wrong), reply to this email with:\n\n"
+        f"  {VALIDATE_PHRASE}\n\n"
+        f"That stops these reminders.\n\n"
+        f"If this paper should not be on the lab website, speak with Marco first. Only if you "
+        f"both agree, reply with:\n\n"
+        f"  {DISMISS_PHRASE}\n\n"
+        f"That removes the entry and stops these reminders.\n\n"
+        f"Marco is cc'd. This is automated reminder #{n}; it repeats every day until you reply.\n")
+    return subject, body
+
+
 def top_of_reply(text):
-    """Only the new text of a reply: drop quoted lines and the quoted original."""
+    """Only the new text of a reply: drop the quoted original."""
     out = []
     for line in text.splitlines():
-        if line.startswith(">") or re.match(r"On .*wrote:", line.strip()):
+        s = line.strip()
+        if (line.startswith(">") or re.match(r"On .*wrote:", s) or s.startswith("From:")
+                or s.startswith("-----Original Message") or s.startswith("________")):
             break
         out.append(line)
     return "\n".join(out)
 
 
-def check_dismissals(state, allowed_senders):
-    """Mark papers dismissed when a lab member replies with the dismissal phrase."""
+def sender_allowed(sender, allowed):
+    return sender in allowed or sender.endswith("@stanford.edu") or sender.endswith(".stanford.edu")
+
+
+def read_replies(state, allowed):
+    """Apply validate/dismiss replies from the inbox to pending entries."""
     user, pw = os.environ.get("GMAIL_USER"), os.environ.get("GMAIL_APP_PASSWORD")
-    if not (user and pw) or not state:
+    if not (user and pw):
+        sys.exit("GMAIL_USER / GMAIL_APP_PASSWORD not set; cannot read replies")
+    pending = {k: e for k, e in state.items() if e.get("status") == "pending"}
+    if not pending:
         return
-    since = (dt.date.today() - dt.timedelta(days=45)).strftime("%d-%b-%Y")
+    since = (dt.date.today() - dt.timedelta(days=60)).strftime("%d-%b-%Y")
     m = imaplib.IMAP4_SSL("imap.gmail.com", timeout=30)
     m.login(user, pw)
     m.select("INBOX", readonly=True)
-    _, ids = m.search(None, f'(SINCE {since})')
+    _, ids = m.search(None, f"(SINCE {since})")
     for i in ids[0].split():
         _, data = m.fetch(i, "(RFC822)")
         msg = email.message_from_bytes(data[0][1])
         sender = email.utils.parseaddr(msg.get("From", ""))[1].lower()
-        if sender not in allowed_senders:  # ignore anyone not in the lab
+        if not sender_allowed(sender, allowed):
             continue
         body = ""
         for part in msg.walk():
             if part.get_content_type() == "text/plain":
                 body += part.get_payload(decode=True).decode(errors="ignore")
-        if norm(DISMISS_PHRASE) not in norm(top_of_reply(body)):
+        reply = norm(top_of_reply(body))
+        verdict = ("dismissed" if norm(DISMISS_PHRASE) in reply
+                   else "validated" if norm(VALIDATE_PHRASE) in reply else None)
+        if not verdict:
             continue
-        subj = norm(msg.get("Subject", ""))
-        for key, entry in state.items():
-            if key in subj and not entry.get("dismissed"):
-                entry["dismissed"] = True
-                print(f"DISMISSED by {sender}: {entry['title']}")
+        subj = norm(str(make_header(decode_header(msg.get("Subject", "")))))
+        for key, entry in pending.items():
+            if key in subj and entry["status"] == "pending":
+                entry.update(status=verdict, by=sender, on=dt.date.today().isoformat())
+                print(f"{verdict.upper()} by {sender}: {entry['title']}")
     m.logout()
 
+
+# --- Main --------------------------------------------------------------------
 
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--send", action="store_true")
+    ap.add_argument("--commit", action="store_true")
     ap.add_argument("--init", action="store_true")
     ap.add_argument("--fixture")
-    ap.add_argument("--show", action="store_true", help="print full email text")
+    ap.add_argument("--show", action="store_true")
     args = ap.parse_args()
 
     members, marco = load_roster()
     if not marco or not marco["scholar"]:
         sys.exit("Could not find Marco's Scholar ID in public/_people")
+    marco_email = os.environ.get("MARCO_EMAIL") or "pavone@stanford.edu"
     articles = json.load(open(args.fixture)) if args.fixture else fetch_articles(marco["scholar"])
-    bib = bib_titles()
-    state = json.load(open(STATE)) if STATE.exists() else {}
+    bib_text = BIB.read_text()
+    original_bib = bib_text
+    state = json.loads(STATE.read_text()) if STATE.exists() else {}
     today = dt.date.today()
-    min_year = today.year - SINCE_YEARS
-    marco_email = os.environ.get("MARCO_EMAIL", "pavone@stanford.edu")
-    if args.send and not marco_email:
-        sys.exit("MARCO_EMAIL not set; refusing to send without cc'ing Marco")
+    tag = "SEND" if args.send else "DRY "
+
     if args.send and not args.fixture:
         allowed = {m["email"].lower() for m in members if m["email"]} | {marco_email.lower()}
-        check_dismissals(state, allowed)
+        read_replies(state, allowed)
+    for e in state.values():  # dismissed papers come off the site
+        if e.get("status") == "dismissed" and e.get("bibkey") and not e.get("removed"):
+            bib_text = remove_bot_entry(bib_text, e["bibkey"])
+            e["removed"] = True
 
+    # 1. Add an entry for each recent lab paper that is missing from the bib.
+    titles = bib_titles(bib_text)
     for art in articles:
         title = art.get("title", "")
         year = int(art["year"]) if str(art.get("year", "")).isdigit() else today.year
         key = norm(title)
-        if in_bib(title, bib):
-            state.pop(key, None)  # published; stop tracking
+        if key in state or year < today.year - SINCE_YEARS or in_bib(title, titles):
             continue
-        if year < min_year:
-            continue
-        entry = state.get(key, {"title": title, "sent": 0, "last": None})
         if args.init:
-            entry["dismissed"] = True
-            state[key] = entry
+            state[key] = {"title": title, "status": "preexisting"}
             continue
-        if entry.get("dismissed"):
-            continue
-        if entry["last"] and (today - dt.date.fromisoformat(entry["last"])).days < REMIND_EVERY_DAYS:
-            continue
-        authors = [a.strip() for a in full_authors(art).split(",") if a.strip()]
-        who = pick_recipient(authors, members)
+        arxiv = arxiv_lookup(title, art.get("publication", ""))
+        authors = arxiv["authors"] if arxiv else scholar_authors(art)
+        who = next((m for a in authors for m in members if is_author(m, a)), None)
         if not who:
             continue  # no current PhD/postdoc on this paper
-        to = who["email"] or os.environ.get("FALLBACK_EMAIL") or os.environ.get("GMAIL_USER", "")
-        link = art.get("link", "")
-        first = who["name"].split()[0]
-        body = (f"Hi {first},\n\n"
-                f"There is a publication with author list \"{', '.join(authors)}\" on Google Scholar "
-                f"that isn't on the lab website:\n\n"
-                f"  \"{title}\" ({year})\n  {link}\n\n"
-                f"Please add it by adding a BibTeX entry to content/bibliography/ASL_Bib.bib in "
-                f"https://github.com/StanfordASL/stanfordasl.github.io (a pull request is fine). "
-                f"Marco is cc'd and will see these reminders until it is up.\n\n"
-                f"If this paper should NOT be on the lab website, reply to this email with the phrase:\n\n"
-                f"  {DISMISS_PHRASE}\n\n"
-                f"Only send that if you have spoken to Marco and you both agree the paper should not "
-                f"be on the lab website. Doing so stops these reminders.\n\n"
-                f"This is an automated reminder (#{entry['sent'] + 1}). It repeats every day "
-                f"until the paper is on the site.\n")
-        subject = f"[ASL website] Publication not on the lab website: {title}"
-        cc = marco_email or "MARCO_EMAIL_NOT_SET"
-        note = "" if who["email"] else "  [no email on page; using fallback]"
-        print(f"{'SEND' if args.send else 'DRY '}  to {who['name']} <{to}> cc {cc}: {title}{note}")
+        if not who["email"]:
+            print(f"warn: no email for {who['name']}; skipping {title!r}", file=sys.stderr)
+            continue
+        if arxiv and arxiv["year"].isdigit():
+            year = int(arxiv["year"])
+        bibkey, bibtex = build_entry(art, authors, arxiv, year, bib_text, today)
+        bib_text = insert_entry(bib_text, bibtex)
+        titles.append(norm(title))
+        state[key] = {
+            "title": arxiv["title"] if arxiv else title, "year": year, "bibkey": bibkey,
+            "bibtex": bibtex, "authors": ", ".join(authors),
+            "source": "arXiv" if arxiv else "Google Scholar",
+            "link": f"https://arxiv.org/abs/{arxiv['id']}" if arxiv else art.get("link", ""),
+            "recipient": who["name"], "email": who["email"], "status": "pending",
+            "sent": 0, "last": None, "added": today.isoformat()}
+        print(f"{tag}  add {bibkey} ({state[key]['source']}): {state[key]['title']}")
+        if args.show:
+            print(bibtex)
+
+    # 2. Commit the bib before any email points at it.
+    if args.send and bib_text != original_bib:
+        BIB.write_text(bib_text)
+        if args.commit:
+            git_commit_push([BIB], "Sync lab publications from Google Scholar [skip ci]")
+
+    # 3. Email (and re-email daily) everyone with a pending entry.
+    for key, e in state.items():
+        if e.get("status") != "pending":
+            continue
+        if not in_bib(e["title"], bib_titles(bib_text)):
+            e["status"] = "removed"  # someone took it off the site by hand
+            continue
+        if e["last"] and (today - dt.date.fromisoformat(e["last"])).days < REMIND_EVERY_DAYS:
+            continue
+        subject, body = email_text(e, e["authors"], e["sent"] + 1)
+        print(f"{tag}  email {e['recipient']} <{e['email']}> cc {marco_email}: {e['title']}")
         if args.show:
             print(f"Subject: {subject}\n\n{body}\n{'-' * 60}")
         if args.send:
-            send(to, marco_email, subject, body)
-        entry.update(sent=entry["sent"] + 1, last=today.isoformat())
-        state[key] = entry
+            send(e["email"], marco_email, subject, body)
+        e.update(sent=e["sent"] + 1, last=today.isoformat())
 
     if args.send or args.init:
-        STATE.write_text(json.dumps(state, indent=1, sort_keys=True))
+        STATE.write_text(json.dumps(state, indent=1, sort_keys=True) + "\n")
 
 
 if __name__ == "__main__":
